@@ -12,6 +12,7 @@ os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "radar_j
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib import colors
+from scipy import signal
 
 from .config import PlotConfig, RadarConfig, TargetConfig
 from .signals import transmit_pulse
@@ -91,6 +92,171 @@ def _peak_preserving_range_downsample(
     return centres, reduced
 
 
+def _isrj_active_slice(signal_data: np.ndarray, radar: RadarConfig) -> slice:
+    envelope = np.abs(signal_data)
+    threshold = max(float(np.max(envelope)) * 1e-6, np.finfo(float).tiny)
+    active = np.flatnonzero(envelope > threshold)
+    if active.size == 0:
+        return slice(0, radar.samples_per_pri)
+    margin = int(round(1.0e-6 * radar.sampling_rate_hz))
+    start = max(0, int(active[0]) - margin)
+    stop = min(radar.samples_per_pri, int(active[-1]) + margin + 1)
+    return slice(start, stop)
+
+
+def _isrj_local_range_mask(
+    range_axis_m: np.ndarray,
+    centre_range_m: float,
+    plot_config: PlotConfig,
+) -> np.ndarray:
+    half_width_m = max(plot_config.rd_zoom_range_half_width_m, 900.0)
+    return np.abs(range_axis_m - centre_range_m) <= half_width_m
+
+
+def _local_false_target_peaks(
+    ranges_m: np.ndarray,
+    amplitudes: np.ndarray,
+    radar: RadarConfig,
+) -> np.ndarray:
+    if ranges_m.size < 3 or not np.any(amplitudes):
+        return np.empty(0, dtype=int)
+    range_bin_m = float(np.mean(np.diff(ranges_m)))
+    peak_distance = max(1, int(round(2.0 * radar.range_resolution_m / range_bin_m)))
+    peaks, properties = signal.find_peaks(
+        amplitudes,
+        distance=peak_distance,
+        prominence=0.08 * float(np.max(amplitudes)),
+    )
+    if peaks.size <= 12:
+        return peaks
+    strongest = np.argsort(properties["prominences"])[-12:]
+    return np.sort(peaks[strongest])
+
+
+def _plot_isrj_time_domain(
+    axis: plt.Axes,
+    diagnostic: np.ndarray,
+    radar: RadarConfig,
+) -> None:
+    window = _isrj_active_slice(diagnostic, radar)
+    time_us = np.arange(radar.samples_per_pri)[window] / radar.sampling_rate_hz * 1e6
+    envelope = np.abs(diagnostic[window])
+    reference = max(float(np.max(envelope)), np.finfo(float).tiny)
+    axis.step(time_us, envelope / reference, where="post", linewidth=1.4, label="采样门控包络")
+    axis.plot(time_us, np.real(diagnostic[window]) / reference, linewidth=0.65, alpha=0.75, label="实部")
+    axis.set(
+        xlabel="快时间（μs）",
+        ylabel="归一化幅度",
+        title="ISRJ时域局部：周期采样门控",
+    )
+    axis.set_ylim(-1.15, 1.2)
+    axis.legend(loc="upper right")
+    axis.grid(alpha=0.25)
+
+
+def _plot_isrj_range_profile(
+    axis: plt.Axes,
+    result: SimulationResult,
+    radar: RadarConfig,
+    target: TargetConfig,
+    plot_config: PlotConfig,
+) -> None:
+    processed = result.processing
+    velocity_index = int(
+        np.argmin(np.abs(processed.velocity_axis_m_s - result.metrics.global_peak_velocity_m_s))
+    )
+    range_mask = _isrj_local_range_mask(
+        processed.range_axis_m,
+        result.metrics.global_peak_range_m,
+        plot_config,
+    )
+    ranges_m = processed.range_axis_m[range_mask]
+    amplitudes = np.abs(processed.range_doppler[velocity_index, range_mask])
+    reference = max(float(np.max(amplitudes)), np.finfo(float).tiny)
+    profile_db = _to_db(amplitudes, reference)
+    axis.plot(ranges_m / 1e3, profile_db, linewidth=0.9, label="局部脉压距离像")
+    peak_indices = _local_false_target_peaks(ranges_m, amplitudes, radar)
+    if peak_indices.size:
+        axis.plot(
+            ranges_m[peak_indices] / 1e3,
+            profile_db[peak_indices],
+            linestyle="none",
+            marker="o",
+            markersize=4.2,
+            markerfacecolor="white",
+            markeredgecolor="tab:blue",
+            label="距离假目标峰",
+        )
+    if ranges_m[0] <= target.range_m <= ranges_m[-1]:
+        axis.axvline(target.range_m / 1e3, color="tab:red", linestyle="--", label="真实目标")
+    axis.set(
+        xlabel="距离（km）",
+        ylabel="局部归一化幅度（dB）",
+        title="ISRJ局部脉冲压缩峰列",
+    )
+    axis.set_ylim(-45, 3)
+    axis.legend(loc="upper right")
+    axis.grid(alpha=0.25)
+
+
+def _plot_isrj_range_doppler(
+    axis: plt.Axes,
+    result: SimulationResult,
+    radar: RadarConfig,
+    plot_config: PlotConfig,
+) -> plt.AxesImage:
+    processed = result.processing
+    range_mask = _isrj_local_range_mask(
+        processed.range_axis_m,
+        result.metrics.global_peak_range_m,
+        plot_config,
+    )
+    velocity_mask = (
+        np.abs(processed.velocity_axis_m_s - result.metrics.global_peak_velocity_m_s)
+        <= plot_config.rd_zoom_velocity_half_width_m_s
+    )
+    if not np.any(range_mask) or not np.any(velocity_mask):
+        raise ValueError("The configured ISRJ zoom window does not contain any range-Doppler bins")
+    local_rd = processed.range_doppler[np.ix_(velocity_mask, range_mask)]
+    reference = max(float(np.max(np.abs(local_rd))), np.finfo(float).tiny)
+    rd_db = np.clip(_to_db(local_rd, reference), -45.0, 0.0)
+    ranges_m = processed.range_axis_m[range_mask]
+    velocities_m_s = processed.velocity_axis_m_s[velocity_mask]
+    image = axis.imshow(
+        rd_db,
+        origin="lower",
+        aspect="auto",
+        extent=[ranges_m[0] / 1e3, ranges_m[-1] / 1e3, velocities_m_s[0], velocities_m_s[-1]],
+        cmap="turbo",
+        vmin=-45.0,
+        vmax=0.0,
+        interpolation="nearest",
+    )
+    velocity_index = int(
+        np.argmin(np.abs(processed.velocity_axis_m_s - result.metrics.global_peak_velocity_m_s))
+    )
+    amplitudes = np.abs(processed.range_doppler[velocity_index, range_mask])
+    peak_indices = _local_false_target_peaks(ranges_m, amplitudes, radar)
+    if peak_indices.size:
+        axis.plot(
+            ranges_m[peak_indices] / 1e3,
+            np.full(peak_indices.size, result.metrics.global_peak_velocity_m_s),
+            linestyle="none",
+            marker="x",
+            markersize=5.5,
+            markeredgewidth=1.2,
+            color="white",
+            label="假目标点列",
+        )
+    axis.set(
+        xlabel="距离（km）",
+        ylabel="径向速度（m/s）",
+        title="ISRJ局部距离-多普勒点列",
+    )
+    axis.legend(loc="upper right")
+    return image
+
+
 def save_range_doppler_2d(
     result: SimulationResult,
     target: TargetConfig,
@@ -160,9 +326,12 @@ def save_range_doppler_zoom(
     centre_velocity_m_s = (
         result.metrics.global_peak_velocity_m_s if jammer_centred else target.velocity_m_s
     )
+    range_half_width_m = plot_config.rd_zoom_range_half_width_m
+    if result.scenario == "isrj":
+        range_half_width_m = max(range_half_width_m, 900.0)
     range_mask = (
         np.abs(processed.range_axis_m - centre_range_m)
-        <= plot_config.rd_zoom_range_half_width_m
+        <= range_half_width_m
     )
     velocity_mask = (
         np.abs(processed.velocity_axis_m_s - centre_velocity_m_s)
@@ -172,8 +341,17 @@ def save_range_doppler_zoom(
         raise ValueError("The configured zoom window does not contain any range-Doppler bins")
     range_km = processed.range_axis_m[range_mask] / 1e3
     velocity_m_s = processed.velocity_axis_m_s[velocity_mask]
-    rd_db = _to_db(processed.range_doppler[np.ix_(velocity_mask, range_mask)], result.reference_peak)
-    rd_db = np.clip(rd_db, plot_config.db_min, plot_config.db_max)
+    local_rd = processed.range_doppler[np.ix_(velocity_mask, range_mask)]
+    if result.scenario == "isrj":
+        display_reference = max(float(np.max(np.abs(local_rd))), np.finfo(float).tiny)
+        rd_db = np.clip(_to_db(local_rd, display_reference), -45.0, 0.0)
+        vmin, vmax = -45.0, 0.0
+        colorbar_label = "局部归一化幅度（dB）"
+    else:
+        rd_db = _to_db(local_rd, result.reference_peak)
+        rd_db = np.clip(rd_db, plot_config.db_min, plot_config.db_max)
+        vmin, vmax = plot_config.db_min, plot_config.db_max
+        colorbar_label = "相对幅度（dB）"
 
     figure, axis = plt.subplots(figsize=(12, 6.5), facecolor="#FCFCFD")
     figure.subplots_adjust(left=0.09, right=0.88, bottom=0.13, top=0.82)
@@ -183,8 +361,8 @@ def save_range_doppler_zoom(
         aspect="auto",
         extent=[range_km[0], range_km[-1], velocity_m_s[0], velocity_m_s[-1]],
         cmap="turbo",
-        vmin=plot_config.db_min,
-        vmax=plot_config.db_max,
+        vmin=vmin,
+        vmax=vmax,
         interpolation="nearest",
     )
     if jammer_centred:
@@ -199,7 +377,10 @@ def save_range_doppler_zoom(
             label="主干扰峰",
         )
         chart_title = f"{SCENARIO_TITLES[result.scenario]}：干扰假目标簇局部距离-多普勒图"
-        chart_subtitle = "局部窗口以主干扰峰为中心，突出同一速度附近的离散距离假目标结构。"
+        if result.scenario == "isrj":
+            chart_subtitle = "局部窗口与局部色标用于突出同一速度附近的离散距离假目标点列。"
+        else:
+            chart_subtitle = "局部窗口以主干扰峰为中心，突出同一速度附近的离散距离假目标结构。"
     else:
         axis.plot(
             target.range_m / 1e3,
@@ -218,7 +399,7 @@ def save_range_doppler_zoom(
     axis.set_ylabel("径向速度（m/s）")
     axis.legend(loc="upper right", frameon=True, framealpha=0.9)
     colorbar = figure.colorbar(image, ax=axis, pad=0.025)
-    colorbar.set_label("相对幅度（dB）")
+    colorbar.set_label(colorbar_label)
     _add_standalone_header(
         figure,
         chart_title,
@@ -326,12 +507,15 @@ def save_diagnostics(
     figure.suptitle(f"{title}：LFM雷达仿真结果", fontsize=16)
 
     diagnostic = result.target_echo[0] if result.scenario == "baseline" else result.jammer[0]
-    time_us = np.arange(radar.samples_per_pri) / radar.sampling_rate_hz * 1e6
-    axes[0, 0].plot(time_us, np.real(diagnostic), linewidth=0.7, label="实部")
-    axes[0, 0].plot(time_us, np.abs(diagnostic), linewidth=1.0, alpha=0.8, label="包络")
-    axes[0, 0].set(xlabel="快时间（μs）", ylabel="归一化幅度", title="干扰/回波时域波形")
-    axes[0, 0].legend(loc="upper right")
-    axes[0, 0].grid(alpha=0.25)
+    if result.scenario == "isrj":
+        _plot_isrj_time_domain(axes[0, 0], diagnostic, radar)
+    else:
+        time_us = np.arange(radar.samples_per_pri) / radar.sampling_rate_hz * 1e6
+        axes[0, 0].plot(time_us, np.real(diagnostic), linewidth=0.7, label="实部")
+        axes[0, 0].plot(time_us, np.abs(diagnostic), linewidth=1.0, alpha=0.8, label="包络")
+        axes[0, 0].set(xlabel="快时间（μs）", ylabel="归一化幅度", title="干扰/回波时域波形")
+        axes[0, 0].legend(loc="upper right")
+        axes[0, 0].grid(alpha=0.25)
 
     spectrum_signal = diagnostic if np.any(diagnostic) else transmit_pulse(radar)
     spectrum = np.fft.fftshift(np.fft.fft(spectrum_signal))
@@ -346,33 +530,41 @@ def save_diagnostics(
     range_mask = (processed.range_axis_m >= plot_config.range_min_m) & (
         processed.range_axis_m <= plot_config.range_max_m
     )
-    profile_db = _to_db(processed.range_profile, result.range_reference_peak)
-    axes[1, 0].plot(processed.range_axis_m[range_mask] / 1e3, profile_db[range_mask], linewidth=0.8)
-    axes[1, 0].axvline(target.range_m / 1e3, color="tab:red", linestyle="--", label="真实目标")
-    axes[1, 0].set(xlabel="距离（km）", ylabel="相对幅度（dB）", title="脉冲压缩距离像")
-    axes[1, 0].set_ylim(plot_config.db_min, plot_config.db_max)
-    axes[1, 0].legend(loc="upper right")
-    axes[1, 0].grid(alpha=0.25)
+    if result.scenario == "isrj":
+        _plot_isrj_range_profile(axes[1, 0], result, radar, target, plot_config)
+    else:
+        profile_db = _to_db(processed.range_profile, result.range_reference_peak)
+        axes[1, 0].plot(processed.range_axis_m[range_mask] / 1e3, profile_db[range_mask], linewidth=0.8)
+        axes[1, 0].axvline(target.range_m / 1e3, color="tab:red", linestyle="--", label="真实目标")
+        axes[1, 0].set(xlabel="距离（km）", ylabel="相对幅度（dB）", title="脉冲压缩距离像")
+        axes[1, 0].set_ylim(plot_config.db_min, plot_config.db_max)
+        axes[1, 0].legend(loc="upper right")
+        axes[1, 0].grid(alpha=0.25)
 
-    rd_db = _to_db(processed.range_doppler[:, range_mask], result.reference_peak)
-    image = axes[1, 1].imshow(
-        rd_db,
-        origin="lower",
-        aspect="auto",
-        extent=[
-            processed.range_axis_m[range_mask][0] / 1e3,
-            processed.range_axis_m[range_mask][-1] / 1e3,
-            processed.velocity_axis_m_s[0],
-            processed.velocity_axis_m_s[-1],
-        ],
-        cmap="turbo",
-        vmin=plot_config.db_min,
-        vmax=plot_config.db_max,
-    )
-    axes[1, 1].plot(target.range_m / 1e3, target.velocity_m_s, "wo", markerfacecolor="none", label="真实目标")
-    axes[1, 1].set(xlabel="距离（km）", ylabel="径向速度（m/s）", title="距离-多普勒图")
-    axes[1, 1].legend(loc="upper right")
-    figure.colorbar(image, ax=axes[1, 1], label="相对幅度（dB）")
+    if result.scenario == "isrj":
+        image = _plot_isrj_range_doppler(axes[1, 1], result, radar, plot_config)
+        colorbar_label = "局部归一化幅度（dB）"
+    else:
+        rd_db = _to_db(processed.range_doppler[:, range_mask], result.reference_peak)
+        image = axes[1, 1].imshow(
+            rd_db,
+            origin="lower",
+            aspect="auto",
+            extent=[
+                processed.range_axis_m[range_mask][0] / 1e3,
+                processed.range_axis_m[range_mask][-1] / 1e3,
+                processed.velocity_axis_m_s[0],
+                processed.velocity_axis_m_s[-1],
+            ],
+            cmap="turbo",
+            vmin=plot_config.db_min,
+            vmax=plot_config.db_max,
+        )
+        axes[1, 1].plot(target.range_m / 1e3, target.velocity_m_s, "wo", markerfacecolor="none", label="真实目标")
+        axes[1, 1].set(xlabel="距离（km）", ylabel="径向速度（m/s）", title="距离-多普勒图")
+        axes[1, 1].legend(loc="upper right")
+        colorbar_label = "相对幅度（dB）"
+    figure.colorbar(image, ax=axes[1, 1], label=colorbar_label)
 
     figure.savefig(path, dpi=plot_config.dpi)
     return path

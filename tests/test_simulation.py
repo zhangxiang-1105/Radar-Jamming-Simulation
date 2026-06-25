@@ -9,7 +9,7 @@ from scipy import signal
 from radar_jamming.config import SCENARIOS, load_config
 from radar_jamming.jammers import generate_jammer
 from radar_jamming.processing import range_doppler_process
-from radar_jamming.plotting import close_all, save_range_doppler_2d, save_range_doppler_3d
+from radar_jamming.plotting import close_all, save_diagnostics, save_range_doppler_2d, save_range_doppler_3d
 from radar_jamming.signals import active_power, transmit_pulse
 from radar_jamming.simulation import run_scenario
 
@@ -181,6 +181,19 @@ def test_isrj_has_expected_sampling_duty_cycle(config):
     assert first_pulse_active == pytest.approx(expected, rel=0.25)
 
 
+def test_default_isrj_keeps_visible_sampling_gaps(config):
+    jammer = generate_jammer(
+        "isrj",
+        config.radar,
+        config.target,
+        config.jammers["isrj"],
+        np.random.default_rng(19),
+    )
+    active_indices = np.flatnonzero(np.abs(jammer[0]) > 0)
+    active_span = active_indices[-1] - active_indices[0] + 1
+    assert active_indices.size / active_span < 0.35
+
+
 def test_isrj_repeat_count_changes_retransmitted_waveform(config):
     single_params = deepcopy(config.jammers["isrj"])
     single_params["repeat_count"] = 1
@@ -331,6 +344,15 @@ def test_discrete_false_target_zoom_plot_is_written(config, tmp_path, scenario):
     plot_config = deepcopy(config.plot)
     plot_config.dpi = 60
     path = save_range_doppler_zoom(result, config.target, plot_config, tmp_path)
+    assert path.is_file() and path.stat().st_size > 10_000
+    close_all()
+
+
+def test_isrj_diagnostics_plot_is_written(config, tmp_path):
+    result = run_scenario(config, "isrj")
+    plot_config = deepcopy(config.plot)
+    plot_config.dpi = 60
+    path = save_diagnostics(result, config.radar, config.target, plot_config, tmp_path)
     assert path.is_file() and path.stat().st_size > 10_000
     close_all()
 

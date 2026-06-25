@@ -82,7 +82,7 @@ class PlotConfig:
     range_max_m: float = 15_000.0
     db_min: float = -60.0
     db_max: float = 20.0
-    show: bool = True
+    show: bool = False
     dpi: int = 150
     rd_3d_max_range_bins: int = 480
     rd_3d_elevation_deg: float = 32.0
