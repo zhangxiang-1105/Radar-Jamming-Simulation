@@ -1,0 +1,13 @@
+{
+  "scenario": "isrj",
+  "configured_snr_db": 20.0,
+  "measured_snr_db": 19.998904163661106,
+  "configured_jsr_db": 15.0,
+  "measured_jsr_db": 15.0,
+  "global_peak_range_m": 9570.87422165,
+  "global_peak_velocity_m_s": 15.223835757812498,
+  "target_cell_db": -0.006683632052617733,
+  "strongest_false_peak_db": 6.559102648670924,
+  "peak_sidelobe_ratio_db": 6.565786280723542,
+  "rd_floor_db": -58.69785399970364
+}

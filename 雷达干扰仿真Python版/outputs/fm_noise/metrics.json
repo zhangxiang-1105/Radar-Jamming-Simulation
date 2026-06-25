@@ -1,0 +1,13 @@
+{
+  "scenario": "fm_noise",
+  "configured_snr_db": 20.0,
+  "measured_snr_db": 19.99721542065226,
+  "configured_jsr_db": 15.0,
+  "measured_jsr_db": 15.0,
+  "global_peak_range_m": 7996.96381715,
+  "global_peak_velocity_m_s": 15.223835757812498,
+  "target_cell_db": 0.07041562787718966,
+  "strongest_false_peak_db": -7.861528334867249,
+  "peak_sidelobe_ratio_db": -7.931943962744439,
+  "rd_floor_db": -21.068879354486533
+}
